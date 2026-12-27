@@ -1732,6 +1732,10 @@ void ReadRandomItemTable(Context& context, std::vector<Point>& points) {
             p.row_name.push_back('_');
             p.row_name += std::to_string(row_id.number - 1U);
         }
+        // 剧情点位（如 ..._Item_E06_066_1_5_MainStory）只在剧情状态到位时才刷出可拾取物：
+        // 平时跑这里会一直等不到目标、反复传送且零产出，区域配额规则也管不到它。
+        // 读表阶段直接剔除，避免进入待跑列表。
+        if (p.row_name.find("MainStory") != std::string::npos) continue;
         if (category == "shop_steal" && IsExcludedShopPoint(p.row_name)) continue;
         p.x = x;
         p.y = y;
@@ -5876,6 +5880,6 @@ ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(
         anomaly::sdk::StringView("ccyellowstar.box-auto"),
         anomaly::sdk::StringView("Resource Auto Pickup"),
         anomaly::sdk::StringView("CCYellowStar"),
-        anomaly::sdk::StringView("0.1.17"), Load, Start, Stop, Unload, Update, Draw};
+        anomaly::sdk::StringView("0.1.18"), Load, Start, Stop, Unload, Update, Draw};
     return anomaly::sdk::Ok();
 }
