@@ -166,6 +166,15 @@ constexpr std::uint32_t kFoodRegionSpentPicks = 39;
 // whose allowance is used up keep all their remaining points in the table, and each one
 // costs the whole actor-load wait.
 constexpr std::uint32_t kFoodEmptyRegionRunDefault = 3;
+// 单个食物的空点复核：点位等不到 actor、准备放弃时，以该点位为圆心扫这么大一圈，看同区还有没有
+// 未拾取点位上正刷着箱子。找到 ⇒ 这个点只是此刻没刷，不计入「连续空点」，更不该据此跳整区；
+// 找不到 ⇒ 这区确实空了，照常计数。依据是箱子按「已加载区域」分配名额。
+constexpr double kItemFoodRecheckRadiusCentimeters = 30000.0;
+// 距离门：前瞻标注只覆盖这个半径内的点位——圈外扫不到 actor，不能据此判空。
+// 取复核半径的 0.8，保证被标注的点一定落在实际扫过的圆内。
+constexpr double kItemFoodDistanceGateCentimeters = 25000.0;
+// 一次往后看多少个点位。超过这个长度意义不大：走完要一分多钟，期间名额可能变。
+constexpr std::size_t kItemFoodForwardWindow = 40;
 
 struct RawName final {
     std::int32_t comparison_index{};
@@ -310,6 +319,12 @@ struct Context final {
     std::atomic<std::uint32_t> food_empty_region_run{kFoodEmptyRegionRunDefault};
     std::string food_empty_group;
     std::uint32_t food_empty_run{};
+    // 单个食物：上一次复核已经确认「点位范围内没有 actor」的点，轮到它们时直接跳过，
+    // 不再为一个空点等满整个加载窗口。只在一次复核内有效，下次复核重新判定。
+    std::unordered_set<std::string> item_food_known_empty;
+    // 本次耗时：从「开始自动拾取」到跑完或手动停止的分钟数，`< 0` 表示本轮还没结束。
+    std::chrono::steady_clock::time_point run_started_at{};
+    double run_elapsed_minutes{-1.0};
     std::chrono::steady_clock::time_point food_state_refresh_at{};
     const AnomalyNteSkillsServiceV1* skills{};
     const AnomalyNteSkillInvocationServiceV1* skill_invocation{};
@@ -329,6 +344,14 @@ struct Context final {
     std::atomic_bool manual_teleport_pending{};
     std::atomic_bool developer_mode{};
     std::atomic_bool stop_movement_pending{};
+    // 钱包最近距离拾取：打开后钱包点位按「离玩家由近到远」重排，只改执行顺序，
+    // 不参与分类和未拾取过滤。作用是少跨区跳，避免按行名字典序在地图上乱窜。
+    std::atomic_bool wallet_nearest_order{};
+    // 单个食物的同一开关。除了重排顺序，它还决定要不要做空点复核和前瞻标注：
+    // 这两项的前提是「按距离连续走」，表序下会跳到扫不到的远处点位，标注就不成立。
+    std::atomic_bool item_food_nearest_order{};
+    // Draw 处在 Render 域，读玩家坐标必须在 Game 域做，所以这里只递一个信号。
+    std::atomic_bool nearest_sort_pending{};
     double manual_teleport_x{}, manual_teleport_y{}, manual_teleport_z{};
     std::atomic<double> teleport_z_offset{kTeleportZOffset};
     std::uint32_t teleport_status_code{ANOMALY_STATUS_V1_OK};
@@ -413,13 +436,27 @@ bool DeveloperModeEnabled(const AnomalyUiServiceV1* ui) noexcept {
         ui->developer_mode_enabled(ui->user) != 0;
 }
 
+// Optional services may be published after Load(); resolve the player service lazily so
+// position reads such as nearest sorting do not stay stuck on a null Load-time pointer.
+const AnomalyNtePlayerServiceV1* ResolvePlayerService(Context& context) noexcept {
+    if (context.player == nullptr) {
+        context.player = anomaly::sdk::Host(context.host)
+            .Query<AnomalyNtePlayerServiceV1>(ANOMALY_NTE_PLAYER_SERVICE_V1_ID,
+                                              ANOMALY_NTE_PLAYER_SERVICE_V1_VERSION)
+            .get();
+    }
+    return context.player;
+}
+
 bool SnapshotPlayerPosition(Context& context, double (&position)[3]) noexcept {
-    if (context.player == nullptr || context.player->snapshot == nullptr) {
+    const auto* player = ResolvePlayerService(context);
+    if (player == nullptr || player->snapshot == nullptr) {
         return false;
     }
     AnomalyNtePlayerSnapshotV1 snapshot{sizeof(snapshot)};
-    if (context.player->snapshot(context.player->user, &snapshot).code !=
+    if (player->snapshot(player->user, &snapshot).code !=
             ANOMALY_STATUS_V1_OK ||
+        (snapshot.flags & ANOMALY_NTE_SNAPSHOT_V1_VALID) == 0 ||
         snapshot.handle.id == 0) {
         return false;
     }
@@ -1575,6 +1612,49 @@ void RebuildFilteredLocked(Context& context) noexcept {
     context.type_prefix = std::string(ActorPrefixForChoice(context.type_choice));
 }
 
+// 全局最近邻：从玩家当前位置出发，每次在剩余点位里取平面上最近的一个。
+// 行名是 Point 名的字典序（..._A_001、..._A_002…），和空间位置无关，按表序走等于在地图上
+// 乱窜。钱包点位是随机物品表里的子集，数量有限，O(n²) 的朴素贪心足够，不做区域分桶。
+void SortPointsByDistance(std::vector<Point>& points, const double from_x,
+                          const double from_y) {
+    if (points.size() < 2) return;
+    std::vector<Point> sorted;
+    sorted.reserve(points.size());
+    std::vector<bool> taken(points.size(), false);
+    double cursor_x = from_x;
+    double cursor_y = from_y;
+    for (std::size_t done = 0; done < points.size(); ++done) {
+        std::size_t pick = points.size();
+        double pick_distance = 0.0;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            if (taken[i]) continue;
+            const double distance = PlanarDistanceSquared(
+                points[i].x, points[i].y, cursor_x, cursor_y);
+            if (pick == points.size() || distance < pick_distance) {
+                pick = i;
+                pick_distance = distance;
+            }
+        }
+        taken[pick] = true;
+        cursor_x = points[pick].x;
+        cursor_y = points[pick].y;
+        sorted.push_back(points[pick]);
+    }
+    points = std::move(sorted);
+}
+
+// 当前类型的「最近距离拾取」是否打开。钱包和单个食物各有独立开关，其余类型没有。
+bool NearestOrderEnabled(const Context& context,
+                         const std::string_view category) noexcept {
+    if (category == "wallet") {
+        return context.wallet_nearest_order.load(std::memory_order_relaxed);
+    }
+    if (category == "item_food") {
+        return context.item_food_nearest_order.load(std::memory_order_relaxed);
+    }
+    return false;
+}
+
 void ReadRandomItemTable(Context& context, std::vector<Point>& points) {
     void* table_object{};
     if (!ObjectsReady(context.objects)) return;
@@ -2186,6 +2266,184 @@ void RefreshFoodRegionState(Context& context) noexcept {
     }
 }
 
+// 反查 actor 所属的单个食物点位：actor 不带点位名，坐标也可能偏几十米，只有找最近的静态点位
+// 才能分清「是自己的」还是「隔壁的」。已拾取的点不在 context.points 里，所以这里天然只返回未拾取点。
+bool NearestItemFoodPoint(Context& context, const double x, const double y,
+                          const std::string_view region_key, std::string& row_name,
+                          double& distance_squared) noexcept {
+    distance_squared = 0.0;
+    bool found = false;
+    for (const Point& q : context.points) {
+        if (q.category != "item_food") continue;
+        std::string key;
+        if (!FoodGroupOf(q.row_name, key) || key != region_key) continue;
+        const double distance = PlanarDistanceSquared(q.x, q.y, x, y);
+        if (!found || distance < distance_squared) {
+            found = true;
+            distance_squared = distance;
+            row_name = q.row_name;
+        }
+    }
+    return found;
+}
+
+// 空点复核：以点位 p 为圆心扫 kItemFoodRecheckRadiusCentimeters，数「同区未拾取点位上」的单个食物
+// actor。意义只有一个——区分两种「空」：
+//   ① 这个点位此刻恰好没刷（同区别处还有货）⇒ 不该计入连续空点，更不该据此跳整区；
+//   ② 这个区域本周已经捡完 ⇒ 同区未拾取点位上找不到 actor，照常计数。
+std::uint32_t CountSameRegionItemFoodActors(
+    Context& context, const Point& p, const std::string_view region_key,
+    long long& nearest_cm, long long& deviation_cm,
+    // 可选：把每个 actor 反查到的「所属点位名」带出去，供前瞻标注定位它在排序中的位置。
+    std::vector<std::string>* out_owner_names) noexcept {
+    nearest_cm = -1;
+    deviation_cm = -1;
+    if (context.points.empty()) return 0;
+    if (context.g_objects_address == 0 &&
+        !ResolveRipRelative(context, kGObjectsPattern, native_layout.kGObjectsAddend,
+                            context.g_objects_address)) {
+        return 0;
+    }
+    std::int32_t count{};
+    std::int32_t num_chunks{};
+    std::uintptr_t items{};
+    if (!Read(reinterpret_cast<const void*>(
+                  context.g_objects_address + native_layout.kObjectItemsOffset), items) ||
+        items == 0 ||
+        !Read(reinterpret_cast<const void*>(
+                  context.g_objects_address + native_layout.kObjectCountOffset), count) ||
+        !Read(reinterpret_cast<const void*>(
+                  context.g_objects_address + native_layout.kObjectNumChunksOffset), num_chunks) ||
+        count <= 0 || num_chunks <= 0) {
+        return 0;
+    }
+    // 类名前缀与 ScanForActor 用同一套匹配（子串包含）：单个食物是 PropBox_Once。同一个前缀下
+    // 还有监狱资源，所以下面还要用「反查到的点位类别」二次确认，避免把监狱的箱子算成这区有货。
+    const std::string actor_prefix(ActorPrefixForCategory("item_food"));
+    if (actor_prefix.empty()) return 0;
+    const double radius_squared =
+        kItemFoodRecheckRadiusCentimeters * kItemFoodRecheckRadiusCentimeters;
+    std::uint32_t same_region{};
+    std::uint32_t current_chunk_index = 0xFFFFFFFFu;
+    std::uintptr_t chunk{};
+    for (std::int32_t i = 0; i < count; ++i) {
+        const auto chunk_index = static_cast<std::uint32_t>(i) / native_layout.kObjectChunkSize;
+        if (chunk_index != current_chunk_index) {
+            current_chunk_index = chunk_index;
+            if (!Read(reinterpret_cast<const void*>(
+                          items + static_cast<std::uintptr_t>(chunk_index) * sizeof(void*)),
+                      chunk) ||
+                chunk == 0) {
+                continue;
+            }
+        }
+        const auto within = static_cast<std::uint32_t>(i) % native_layout.kObjectChunkSize;
+        std::uintptr_t object{};
+        if (!Read(reinterpret_cast<const void*>(
+                      chunk + static_cast<std::uintptr_t>(within) * native_layout.kObjectItemStride),
+                  object) ||
+            object == 0) {
+            continue;
+        }
+        std::uintptr_t cls{};
+        if (!Read(reinterpret_cast<const void*>(object + native_layout.kObjectClassOffset), cls) ||
+            cls == 0) {
+            continue;
+        }
+        std::string cls_name;
+        const auto cached = context.class_name_cache.find(cls);
+        if (cached != context.class_name_cache.end()) {
+            cls_name = cached->second;
+        } else {
+            cls_name = ObjectName(context.names, cls);
+            context.class_name_cache[cls] = cls_name;
+        }
+        if (cls_name.find(actor_prefix) == std::string::npos) continue;
+        std::uintptr_t root{};
+        if (!Read(reinterpret_cast<const void*>(object + native_layout.kActorRootComponentOffset),
+                  root) ||
+            root == 0) {
+            continue;
+        }
+        double bx{}, by{}, bz{};
+        if (!Read(reinterpret_cast<const void*>(root + native_layout.kSceneComponentLocationOffset),
+                  bx) ||
+            !Read(reinterpret_cast<const void*>(
+                      root + native_layout.kSceneComponentLocationOffset + 8), by) ||
+            !Read(reinterpret_cast<const void*>(
+                      root + native_layout.kSceneComponentLocationOffset + 16), bz)) {
+            continue;
+        }
+        const double dist_squared = PlanarDistanceSquared(bx, by, p.x, p.y);
+        if (dist_squared > radius_squared) continue;
+        std::string owner_name;
+        double owner_distance_squared = 0.0;
+        if (!NearestItemFoodPoint(context, bx, by, region_key, owner_name,
+                                  owner_distance_squared)) {
+            continue;
+        }
+        // 表外 actor：离最近的静态点位超过 4 m，说明它不生成在任何点位上（运行时动态刷的，
+        // 或者那份表里缺行）。拿它当「这区还有货」会一直拖住连续空点计数，整条不计。
+        if (owner_distance_squared >
+            kTargetActorMaxDistanceCentimeters * kTargetActorMaxDistanceCentimeters) {
+            continue;
+        }
+        ++same_region;
+        if (out_owner_names != nullptr) out_owner_names->push_back(std::move(owner_name));
+        const long long to_point = static_cast<long long>(std::sqrt(dist_squared));
+        const long long to_owner =
+            static_cast<long long>(std::sqrt(owner_distance_squared));
+        if (nearest_cm < 0 || to_point < nearest_cm) nearest_cm = to_point;
+        if (deviation_cm < 0 || to_owner < deviation_cm) deviation_cm = to_owner;
+    }
+    return same_region;
+}
+
+// 放弃点位时调用：owner_names 是这次复核看到的同区 actor 所属的点位名。当前点位之后、到最近一个
+// 「确定有货」点位之间的同类同区点位，只要落在距离门内（即扫过的那一圈），就记进
+// item_food_known_empty，轮到它们时直接跳过，不必再等满一轮加载窗口。
+// 注意：调用点在 Tick 里，context.mutex 已经持有，这里不能再加锁（非递归锁会死锁）。
+void AnnotateItemFoodPoints(Context& context, const Point& p,
+                            const std::string_view region_key,
+                            const std::vector<std::string>& owner_names) {
+    // 每次空点都重新判定，避免沿用上一次（几分钟前）的结论。
+    context.item_food_known_empty.clear();
+    if (owner_names.empty()) return;
+    const std::unordered_set<std::string> anchors(owner_names.begin(), owner_names.end());
+    const double gate_squared =
+        kItemFoodDistanceGateCentimeters * kItemFoodDistanceGateCentimeters;
+    const std::size_t begin = context.current_index + 1;
+    std::size_t end = begin + kItemFoodForwardWindow;
+    if (end > context.filtered_points.size()) end = context.filtered_points.size();
+    std::size_t anchor_index = end;   // 排序上最近的一个「确定有货」位置
+    std::size_t marked = 0;
+    std::size_t scanned = 0;
+    for (std::size_t i = begin; i < end; ++i) {
+        const Point& q = context.filtered_points[i];
+        if (anchors.find(q.row_name) != anchors.end()) {
+            anchor_index = i;
+            break;   // 升序遍历，第一个命中就是最近的那个
+        }
+        if (q.category != "item_food") continue;
+        std::string key;
+        if (!FoodGroupOf(q.row_name, key) || key != region_key) continue;
+        ++scanned;
+        // 距离门：圈外的点位扫不到 actor，不能据此判空，原样留给主流程。
+        if (PlanarDistanceSquared(q.x, q.y, p.x, p.y) > gate_squared) continue;
+        context.item_food_known_empty.insert(q.row_name);
+        ++marked;
+    }
+    if (marked != 0) {
+        LogBox(context, "item-food forward-mark point=" + p.row_name +
+            " anchor=" + (anchor_index < end
+                              ? std::to_string(anchor_index - context.current_index)
+                              : std::string("-1")) +
+            " scanned=" + std::to_string(scanned) +
+            " empty=" + std::to_string(marked) +
+            " actors=" + std::to_string(owner_names.size()));
+    }
+}
+
 bool RefreshUncollectedCatalog(Context& context) noexcept {
     if (!ResolveRandomItemRecords(context)) return false;
     context.uncollected_points.clear();
@@ -2577,7 +2835,21 @@ bool Teleport(Context& context, const Point& p) noexcept {
     return true;
 }
 
+// 一轮结束时结算耗时：自然跑完、手动停止、商店流程中止和传送失败停止都走这里。
+// 调用方必须已持有 context.mutex；没有在跑的一轮（run_started_at 为空）时不做任何事，
+// 避免把上一轮的耗时重复刷新。
+void NoteRunElapsedLocked(
+    Context& context,
+    const std::chrono::steady_clock::time_point now) noexcept {
+    if (context.run_started_at == std::chrono::steady_clock::time_point{}) return;
+    context.run_elapsed_minutes =
+        std::chrono::duration<double, std::ratio<60>>(now - context.run_started_at)
+            .count();
+    context.run_started_at = {};
+}
+
 void StopForTeleportFailure(Context& context, const Point& point) {
+    NoteRunElapsedLocked(context, std::chrono::steady_clock::now());
     context.running = false;
     const std::string code = std::to_string(context.teleport_status_code);
     const std::string reason = context.teleport_status_message[0] != '\0'
@@ -2597,13 +2869,25 @@ bool HasShopStealthSkill(Context& context);
 void Begin(Context& context) {
     std::lock_guard<std::mutex> lock(context.mutex);
     RebuildFilteredLocked(context);
+    context.run_started_at = std::chrono::steady_clock::now();
+    context.run_elapsed_minutes = -1.0;
     context.current_index = context.start_index < context.filtered_points.size()
         ? context.start_index : 0;
+    // 最近距离拾取：开始这一刻按玩家当前位置重排一次，面板上看到的顺序就是接下来实际
+    // 要走的顺序。就近排序和「跳过前 N 个」含义冲突，所以这个模式下起始索引不参与。
+    if (NearestOrderEnabled(context, CategoryForChoice(context.type_choice))) {
+        double position[3]{};
+        if (SnapshotPlayerPosition(context, position)) {
+            SortPointsByDistance(context.filtered_points, position[0], position[1]);
+        }
+        context.current_index = 0;
+    }
     context.picked = 0;
     context.food_empty_groups.clear();
     context.food_empty_group.clear();
     context.food_empty_run = 0;
     context.food_skip_logged.clear();
+    context.item_food_known_empty.clear();
     context.skipped = 0;
     context.running = true;
     ResetPointState(context);
@@ -2611,6 +2895,8 @@ void Begin(Context& context) {
     if (CategoryForChoice(context.type_choice) == "shop_steal" &&
         !HasShopStealthSkill(context)) {
         context.running = false;
+        // 这一轮根本没跑起来，清掉起点，免得上一轮的耗时残留。
+        context.run_started_at = {};
         context.status = context.localizer.Text(
             "status.shop_requires_zankou",
             "Shop stealing requires the Zankou skill.");
@@ -2621,9 +2907,16 @@ void Begin(Context& context) {
 
 void Stop(Context& context) {
     std::lock_guard<std::mutex> lock(context.mutex);
+    NoteRunElapsedLocked(context, std::chrono::steady_clock::now());
     context.running = false;
     context.stop_movement_pending.store(true, std::memory_order_release);
-    context.status = context.localizer.Text("status.stopped", "Stopped");
+    // 手动停止也带上本轮计数，和「跑完」的格式对齐，便于一眼看出停在哪。
+    const std::string picked_str = std::to_string(context.picked);
+    const std::string skipped_str = std::to_string(context.skipped);
+    const std::array args{std::string_view(picked_str),
+                          std::string_view(skipped_str)};
+    context.status = context.localizer.Format(
+        "status.stopped", "Stopped: picked {0}, skipped {1}", args);
 }
 
 struct InteractArrayHeader final {
@@ -2891,6 +3184,7 @@ bool PrepareShopStealth(Context& context, const Point& target, const std::chrono
         }
         if (!arrived && now >= context.shop_safe_retry_at) {
             if (context.shop_safe_transfer_attempts >= kShopSafeMaximumTransferAttempts) {
+                NoteRunElapsedLocked(context, now);
                 context.running = false;
                 context.shop_safe_transfer_pending = false;
                 context.stop_movement_pending = true;
@@ -2915,6 +3209,7 @@ bool PrepareShopStealth(Context& context, const Point& target, const std::chrono
         }
         if (!arrived || now - context.shop_safe_arrival < std::chrono::seconds(2)) {
             if (now >= context.shop_safe_deadline) {
+                NoteRunElapsedLocked(context, now);
                 context.running = false;
                 context.shop_safe_transfer_pending = false;
                 context.stop_movement_pending = true;
@@ -2940,6 +3235,7 @@ bool PrepareShopStealth(Context& context, const Point& target, const std::chrono
             return false;
         }
         if (now >= context.shop_safe_deadline) {
+            NoteRunElapsedLocked(context, now);
             context.running = false;
             context.shop_safe_transfer_pending = false;
             context.stop_movement_pending = true;
@@ -2957,6 +3253,7 @@ bool PrepareShopStealth(Context& context, const Point& target, const std::chrono
     }
     Point safe{"fixed-shop-safe", kShopSafePoint[0], kShopSafePoint[1], kShopSafePoint[2], "shop_steal"};
     if (!Teleport(context, safe)) {
+        NoteRunElapsedLocked(context, now);
         context.running = false;
         context.stop_movement_pending = true;
         context.status = context.localizer.Text(
@@ -3322,6 +3619,21 @@ void TickPickup(Context& context, const Point& p,
 
 void TickFoodPickup(Context& context, const Point& p,
                     const std::chrono::steady_clock::time_point now) {
+    // 前瞻标注：上一次复核已经确认这个点位范围内没有 actor，不必再等满一轮加载窗口。
+    if (p.category == "item_food" &&
+        context.item_food_nearest_order.load(std::memory_order_relaxed) &&
+        context.item_food_known_empty.find(p.row_name) !=
+            context.item_food_known_empty.end()) {
+        ++context.skipped;
+        ++context.current_index;
+        ResetPointState(context);
+        context.due = now;
+        const std::array args{std::string_view(p.row_name)};
+        context.status = context.localizer.Format(
+            "status.item_food_marked_empty", "Marked empty by recheck, skip [{0}]",
+            args);
+        return;
+    }
     if (context.target_actor == 0) {
         context.target_actor =
             ScanForActor(context, p, ActorPrefixForCategory(p.category));
@@ -3355,6 +3667,40 @@ void TickFoodPickup(Context& context, const Point& p,
                           "status.reteleport", "Re-teleport [{0}]",
                           unloaded_args);
             } else {
+                // 单个食物 + 最近距离拾取：放弃前先复核同区还有没有货。找到就说明这个点只是
+                // 此刻没刷，不能计入「连续空点」，否则整片还有货的区域会被提前判死。
+                if (p.category == "item_food" &&
+                    context.item_food_nearest_order.load(std::memory_order_relaxed)) {
+                    std::string region_key;
+                    if (FoodGroupOf(p.row_name, region_key)) {
+                        long long recheck_nearest_cm = -1;
+                        long long recheck_deviation_cm = -1;
+                        std::vector<std::string> owner_names;
+                        const std::uint32_t same_region = CountSameRegionItemFoodActors(
+                            context, p, region_key, recheck_nearest_cm,
+                            recheck_deviation_cm, &owner_names);
+                        LogBox(context, "item-food recheck point=" + p.row_name +
+                            " region=" + region_key + " same=" +
+                            std::to_string(same_region) + " near_cm=" +
+                            std::to_string(recheck_nearest_cm) + " dev_cm=" +
+                            std::to_string(recheck_deviation_cm));
+                        if (same_region > 0) {
+                            AnnotateItemFoodPoints(context, p, region_key, owner_names);
+                            const std::string same_str = std::to_string(same_region);
+                            const std::array args{std::string_view(same_str),
+                                                  std::string_view(p.row_name)};
+                            context.status = context.localizer.Format(
+                                "status.item_food_recheck_has_goods",
+                                "Same region still has {0} loaded points, skip [{1}]",
+                                args);
+                            ++context.skipped;
+                            ++context.current_index;
+                            ResetPointState(context);
+                            context.due = now;
+                            return;
+                        }
+                    }
+                }
                 NoteFoodPointEmpty(context, p.row_name);
                 ++context.skipped;
                 ++context.current_index;
@@ -4140,6 +4486,7 @@ void Tick(Context& context) {
     if (now < context.due) return;
     if (context.current_index >= context.filtered_points.size()) {
         context.running = false;
+        NoteRunElapsedLocked(context, now);
         const std::string picked_str = std::to_string(context.picked);
         const std::string skipped_str = std::to_string(context.skipped);
         const std::array completed_args{
@@ -5025,6 +5372,50 @@ void ANOMALY_CALL Update(void* plugin_context, const double delta_seconds) {
         RefreshFoodRegionState(context);
         ReadTable(context);
         BuildClassMap(context);
+        // 读表会把 filtered_points 重建成表序，最近距离模式下要再排一次。
+        if (context.wallet_nearest_order.load(std::memory_order_relaxed) ||
+            context.item_food_nearest_order.load(std::memory_order_relaxed)) {
+            context.nearest_sort_pending.store(true, std::memory_order_release);
+        }
+    }
+    if (context.nearest_sort_pending.exchange(false, std::memory_order_acq_rel)) {
+        // 面板上勾选开关或切换类型后重排一次，列表顺序随之改变。运行中不动列表：半路换序
+        // 会让 current_index 指向别的点，下次开始时 Begin 会重新排。
+        std::lock_guard<std::mutex> lock(context.mutex);
+        const std::string_view category = CategoryForChoice(context.type_choice);
+        const bool sortable = category == "wallet" || category == "item_food";
+        const bool enabled = NearestOrderEnabled(context, category);
+        if (sortable && !context.running) {
+            if (!enabled) {
+                RebuildFilteredLocked(context);
+            } else {
+                double position[3]{};
+                if (SnapshotPlayerPosition(context, position)) {
+                    SortPointsByDistance(context.filtered_points, position[0],
+                                         position[1]);
+                    const std::string count =
+                        std::to_string(context.filtered_points.size());
+                    LogBox(context, "nearest sort category=" + std::string(category) +
+                        " points=" + count + " from=" +
+                        std::to_string(static_cast<long long>(position[0])) + "," +
+                        std::to_string(static_cast<long long>(position[1])) +
+                        " first=" +
+                        (context.filtered_points.empty()
+                             ? std::string("-")
+                             : context.filtered_points.front().row_name));
+                    const std::array args{std::string_view(count)};
+                    context.status = context.localizer.Format(
+                        "status.nearest_sorted", "Sorted by distance: {0} points",
+                        args);
+                } else {
+                    LogBox(context, "nearest sort failed category=" +
+                        std::string(category) + " reason=player position unavailable");
+                    context.status = context.localizer.Text(
+                        "status.nearest_no_player",
+                        "Player position unavailable; kept table order");
+                }
+            }
+        }
     }
     if (context.begin_pending.exchange(false, std::memory_order_acq_rel)) {
         if (!GetPlayerController(context)) {
@@ -5267,9 +5658,16 @@ void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* supplied_
     };
     for (std::size_t i = 0; i < type_names.size(); ++i) {
         if (ui->button(ui->user, anomaly::sdk::StringView(type_names[i]), 0.0F, 0.0F) != 0) {
-            std::lock_guard<std::mutex> lock(context.mutex);
-            context.type_choice = static_cast<std::uint32_t>(i);
-            RebuildFilteredLocked(context);
+            {
+                std::lock_guard<std::mutex> lock(context.mutex);
+                context.type_choice = static_cast<std::uint32_t>(i);
+                RebuildFilteredLocked(context);
+            }
+            // 切到该类型时列表刚被重建成表序，开关还开着就再排一次。
+            if (NearestOrderEnabled(context,
+                                    CategoryForChoice(static_cast<std::uint32_t>(i)))) {
+                context.nearest_sort_pending.store(true, std::memory_order_release);
+            }
         }
         if (i + 1 < type_names.size() && (i + 1) % 6 != 0 && ui->same_line != nullptr) {
             ui->same_line(ui->user, 0.0F, 4.0F);
@@ -5291,6 +5689,22 @@ void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* supplied_
             "status.shop_requires_zankou",
             "Shop stealing requires the Zankou skill.");
         ui->text(ui->user, anomaly::sdk::StringView(requirement));
+    }
+    // 最近距离拾取：钱包和单个食物各有一个独立开关。打开后点位按「离玩家由近到远」重排，
+    // 下面列表的顺序就是接下来实际要走的顺序；关掉就回到表序。单个食物还额外启用空点复核
+    // 与前瞻标注——这两项的前提是按距离连续走，表序下会跳到扫不到的远处点位。
+    if ((type_choice == 9 || type_choice == 7) && ui->checkbox != nullptr) {
+        std::atomic_bool& toggle = type_choice == 9
+            ? context.wallet_nearest_order
+            : context.item_food_nearest_order;
+        int nearest = toggle.load(std::memory_order_relaxed) ? 1 : 0;
+        const std::string nearest_label =
+            context.localizer.Text("label.nearest_order", "Nearest First");
+        if (ui->checkbox(ui->user, anomaly::sdk::StringView(nearest_label),
+                         &nearest) != 0) {
+            toggle.store(nearest != 0, std::memory_order_relaxed);
+            context.nearest_sort_pending.store(true, std::memory_order_release);
+        }
     }
     const bool developer_mode = context.developer_mode.load(std::memory_order_acquire);
     const std::string mode_label = context.localizer.Text(
@@ -5327,11 +5741,16 @@ void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* supplied_
     // The auto teleport code and the state fields are kept for when a
     // read-only state source is found.
     const bool oracle_type = type_choice == 10 && context.oracle != nullptr;
+    // 最近距离模式永远从最近的点开始，「跳过前 N 个」和就近排序的含义冲突，所以不显示。
+    const bool nearest_order =
+        NearestOrderEnabled(context, CategoryForChoice(type_choice));
     if (!oracle_type) {
-        const std::string start_index_label =
-            context.localizer.Text("label.start_index", "Start Index");
-        ui->input_uint32(ui->user, anomaly::sdk::StringView(start_index_label),
-                         &context.start_index, 1, 1);
+        if (!nearest_order) {
+            const std::string start_index_label =
+                context.localizer.Text("label.start_index", "Start Index");
+            ui->input_uint32(ui->user, anomaly::sdk::StringView(start_index_label),
+                             &context.start_index, 1, 1);
+        }
         const std::string start_label =
             context.localizer.Text("action.start", "Start Auto Pickup");
         if (ui->button(ui->user, anomaly::sdk::StringView(start_label), 0.0F, 0.0F) != 0) {
@@ -5359,14 +5778,26 @@ void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* supplied_
         std::string status;
         std::size_t total{};
         std::size_t current{};
+        double elapsed_minutes{-1.0};
         {
             std::lock_guard<std::mutex> lock(context.mutex);
             status = context.status;
             total = context.filtered_points.size();
             current = context.current_index;
+            elapsed_minutes = context.run_elapsed_minutes;
         }
         if (!status.empty()) {
             ui->text(ui->user, anomaly::sdk::StringView(status));
+        }
+        // 跑完或手动停止后显示本轮耗时（分钟，保留一位小数）；新一轮开始前不显示。
+        if (elapsed_minutes >= 0.0) {
+            const long long tenths =
+                static_cast<long long>(elapsed_minutes * 10.0 + 0.5);
+            const std::string elapsed_text =
+                std::to_string(tenths / 10) + "." + std::to_string(tenths % 10);
+            const std::array elapsed_args{std::string_view(elapsed_text)};
+            ui->text(ui->user, anomaly::sdk::StringView(context.localizer.Format(
+                "label.run_elapsed", "Elapsed: {0} min", elapsed_args)));
         }
         const std::string current_str = std::to_string(current);
         const std::string total_str = std::to_string(total);
@@ -5445,6 +5876,6 @@ ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(
         anomaly::sdk::StringView("ccyellowstar.box-auto"),
         anomaly::sdk::StringView("Resource Auto Pickup"),
         anomaly::sdk::StringView("CCYellowStar"),
-        anomaly::sdk::StringView("0.1.15"), Load, Start, Stop, Unload, Update, Draw};
+        anomaly::sdk::StringView("0.1.17"), Load, Start, Stop, Unload, Update, Draw};
     return anomaly::sdk::Ok();
 }
